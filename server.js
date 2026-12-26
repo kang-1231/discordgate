@@ -33,6 +33,12 @@ if (!CLIENT_ID || !CLIENT_SECRET || !CONTENT_KEY) {
   process.exit(1);
 }
 
+const KEY_FINGERPRINT = crypto
+  .createHash('sha256')
+  .update(String(CONTENT_KEY))
+  .digest('hex')
+  .slice(0, 16);
+
 const stateStore = new Map();
 
 app.get('/auth/discord', (req, res) => {
@@ -46,6 +52,8 @@ app.get('/auth/discord', (req, res) => {
     token: null,
     contentKey: null,
     userId: null,
+    verifiedAt: null,
+    failedAt: null,
     createdAt: Date.now(),
   });
 
@@ -82,6 +90,14 @@ app.get('/callback', async (req, res) => {
 
     const headers = { Authorization: `Bearer ${tokenData.access_token}` };
 
+    // 先拿 Discord 数字 ID：即便后面角色验证失败，也能返回用于失败尝试水印
+    let userId = null;
+    try {
+      const userRes = await fetch('https://discord.com/api/v10/users/@me', { headers });
+      const user = await userRes.json();
+      if (user && user.id) userId = user.id;
+    } catch (_) {}
+
     let passed = false;
     for (const item of ALLOWED) {
       const guildId = item.guildId || item.guild_id;
@@ -102,23 +118,24 @@ app.get('/callback', async (req, res) => {
 
     if (!passed) {
       stored.failed = true;
+      stored.userId = userId;
+      stored.failedAt = Date.now();
       stored.message = '你的账号不在指定社区，或没有对应的身份组。';
       return res.send(page('❌ 验证失败', stored.message));
     }
-
-    const userRes = await fetch('https://discord.com/api/v10/users/@me', { headers });
-    const user = await userRes.json();
 
     stored.verified = true;
     stored.failed = false;
     stored.message = '';
     stored.token = crypto.randomBytes(24).toString('hex');
     stored.contentKey = CONTENT_KEY;
-    stored.userId = user.id;
+    stored.userId = userId;
+    stored.verifiedAt = Date.now();
 
     res.send(page('✅ 验证通过', '请返回 SillyTavern，内容将自动加载。'));
   } catch (err) {
     stored.failed = true;
+    stored.failedAt = Date.now();
     stored.message = err.message || '验证过程出错';
     res.status(500).send(page('⚠️ 验证出错', stored.message));
   }
@@ -132,12 +149,21 @@ app.get('/poll', (req, res) => {
     message: stored?.message || '',
     token: stored?.token || null,
     contentKey: stored?.verified ? stored.contentKey : null,
-    userId: stored?.verified ? stored.userId : null,
+    userId: stored?.userId || null,
+    timestamp: stored?.verified
+      ? stored.verifiedAt
+      : (stored?.failed ? stored.failedAt : null),
+    keyFingerprint: KEY_FINGERPRINT,
   });
 });
 
+app.get('/version', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ keyFingerprint: KEY_FINGERPRINT });
+});
+
 setInterval(() => {
-  const cutoff = Date.now() - 60 * 60 * 1000; // 保留1小时，避免验证中途过期
+  const cutoff = Date.now() - 60 * 60 * 1000;
   for (const [key, value] of stateStore) {
     if (value.createdAt < cutoff) stateStore.delete(key);
   }
