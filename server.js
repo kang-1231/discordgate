@@ -1,32 +1,59 @@
 // server.js
-// 依赖：npm install express node-fetch
 const express = require('express');
 const crypto = require('crypto');
+
 const app = express();
+
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 const PORT = process.env.PORT || 3000;
 
-// ================= 自行修改的配置 =================
+// 从 Render 环境变量读取配置
 const CLIENT_ID     = process.env.DISCORD_CLIENT_ID;
 const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET;
 const CONTENT_KEY   = process.env.CONTENT_KEY;
+
+// ALLOWED 环境变量必须是严格 JSON 数组，例如：
+// [{"guildId":"123","roleId":"456"}]
+let ALLOWED = [];
+try {
+  ALLOWED = JSON.parse(process.env.ALLOWED || '[]');
+} catch (e) {
+  console.error('ALLOWED 环境变量不是合法 JSON:', e.message);
+}
+
+// 自动适配：Render 会自动提供 RENDER_EXTERNAL_URL
 const REDIRECT_URI = process.env.DISCORD_REDIRECT_URI
   || (process.env.RENDER_EXTERNAL_URL
       ? `${process.env.RENDER_EXTERNAL_URL}/callback`
       : `http://localhost:${PORT}/callback`);
 
-// 允许的社区/身份组，可多选；满足任意一组即通过
-// ALLOWED 需要从环境变量解析 JSON
-const ALLOWED = JSON.parse(process.env.ALLOWED_CONFIG || '[]');
-// =====================================================
+if (!CLIENT_ID || !CLIENT_SECRET || !CONTENT_KEY) {
+  console.error('缺少环境变量：DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET / CONTENT_KEY');
+  process.exit(1);
+}
 
 const stateStore = new Map();
 
+// 1. 发起 Discord 授权
 app.get('/auth/discord', (req, res) => {
   const { state } = req.query;
   if (!state) return res.status(400).send('missing state');
+
   stateStore.set(state, {
-    verified: false, token: null, contentKey: null, userId: null, createdAt: Date.now(),
+    verified: false,
+    token: null,
+    contentKey: null,
+    userId: null,
+    createdAt: Date.now(),
   });
+
   const url = 'https://discord.com/api/oauth2/authorize?' + new URLSearchParams({
     client_id: CLIENT_ID,
     redirect_uri: REDIRECT_URI,
@@ -37,6 +64,7 @@ app.get('/auth/discord', (req, res) => {
   res.redirect(url);
 });
 
+// 2. Discord 回调
 app.get('/callback', async (req, res) => {
   const { code, state } = req.query;
   const stored = stateStore.get(state);
@@ -57,11 +85,16 @@ app.get('/callback', async (req, res) => {
     });
     const tokenData = await tokenRes.json();
     if (tokenData.error) throw new Error(tokenData.error_description || 'token exchange failed');
+
     const headers = { Authorization: `Bearer ${tokenData.access_token}` };
 
-    // 遍历允许列表，任意一组满足即通过
+    // 检查是否满足任意一组社区/身份组
     let passed = false;
-    for (const { guildId, roleId } of ALLOWED) {
+    for (const item of ALLOWED) {
+      const guildId = item.guildId;
+      const roleId = item.roleId;
+      if (!guildId || !roleId) continue;
+
       const memberRes = await fetch(
         `https://discord.com/api/v10/users/@me/guilds/${guildId}/member`,
         { headers }
@@ -78,6 +111,7 @@ app.get('/callback', async (req, res) => {
       return res.send(page('❌ 验证失败', '你的账号不满足任意一组社区/身份组要求。'));
     }
 
+    // 拿 Discord 数字 ID，用于后续水印溯源
     const userRes = await fetch('https://discord.com/api/v10/users/@me', { headers });
     const user = await userRes.json();
 
@@ -92,6 +126,7 @@ app.get('/callback', async (req, res) => {
   }
 });
 
+// 3. 脚本轮询结果
 app.get('/poll', (req, res) => {
   const stored = stateStore.get(req.query.state);
   res.json({
@@ -102,6 +137,7 @@ app.get('/poll', (req, res) => {
   });
 });
 
+// 定期清理过期 state
 setInterval(() => {
   const cutoff = Date.now() - 15 * 60 * 1000;
   for (const [key, value] of stateStore) {
@@ -114,4 +150,4 @@ function page(title, body) {
     <h1>${title}</h1><p>${body}</p></body></html>`;
 }
 
-app.listen(PORT, () => console.log(`Auth backend running on port ${PORT}`));
+app.listen(PORT, '0.0.0.0', () => console.log(`Auth backend running on port ${PORT}`));
