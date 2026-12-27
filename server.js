@@ -3,6 +3,7 @@ const express = require('express');
 const crypto = require('crypto');
 const app = express();
 
+app.set('trust proxy', 1);
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -17,11 +18,8 @@ const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET;
 const CONTENT_KEY   = process.env.CONTENT_KEY;
 
 let ALLOWED = [];
-try {
-  ALLOWED = JSON.parse(process.env.ALLOWED || '[]');
-} catch (e) {
-  console.error('ALLOWED 环境变量不是合法 JSON:', e.message);
-}
+try { ALLOWED = JSON.parse(process.env.ALLOWED || '[]'); }
+catch (e) { console.error('ALLOWED 环境变量不是合法 JSON:', e.message); }
 
 const REDIRECT_URI = process.env.DISCORD_REDIRECT_URI
   || (process.env.RENDER_EXTERNAL_URL
@@ -33,28 +31,39 @@ if (!CLIENT_ID || !CLIENT_SECRET || !CONTENT_KEY) {
   process.exit(1);
 }
 
-const KEY_FINGERPRINT = crypto
-  .createHash('sha256')
-  .update(String(CONTENT_KEY))
-  .digest('hex')
-  .slice(0, 16);
+const KEY_FINGERPRINT = crypto.createHash('sha256').update(String(CONTENT_KEY)).digest('hex').slice(0, 16);
 
 const stateStore = new Map();
+const ipLastAuth = new Map();
+const AUTH_COOLDOWN_MS = 3 * 60 * 1000; // 每 IP 3 分钟一次
+const MAX_STATES = 2000;
 
 app.get('/auth/discord', (req, res) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const last = ipLastAuth.get(ip) || 0;
+  if (now - last < AUTH_COOLDOWN_MS) {
+    const wait = Math.ceil((AUTH_COOLDOWN_MS - (now - last)) / 1000);
+    return res.status(429).send(`Too many requests. Please wait ${wait}s.`);
+  }
+  ipLastAuth.set(ip, now);
+  if (ipLastAuth.size > 5000) {
+    const cutoff = now - AUTH_COOLDOWN_MS;
+    for (const [k, v] of ipLastAuth) if (v < cutoff) ipLastAuth.delete(k);
+  }
+
   const { state } = req.query;
   if (!state) return res.status(400).send('missing state');
 
+  if (stateStore.size >= MAX_STATES) {
+    const removeCount = Math.max(1, Math.floor(MAX_STATES * 0.2));
+    for (const k of [...stateStore.keys()].slice(0, removeCount)) stateStore.delete(k);
+  }
+
   stateStore.set(state, {
-    verified: false,
-    failed: false,
-    message: '',
-    token: null,
-    contentKey: null,
-    userId: null,
-    verifiedAt: null,
-    failedAt: null,
-    createdAt: Date.now(),
+    verified: false, failed: false, message: '',
+    token: null, contentKey: null, userId: null,
+    verifiedAt: null, failedAt: null, createdAt: Date.now(),
   });
 
   const url = 'https://discord.com/api/oauth2/authorize?' + new URLSearchParams({
@@ -90,7 +99,6 @@ app.get('/callback', async (req, res) => {
 
     const headers = { Authorization: `Bearer ${tokenData.access_token}` };
 
-    // 先拿 Discord 数字 ID：即便后面角色验证失败，也能返回用于失败尝试水印
     let userId = null;
     try {
       const userRes = await fetch('https://discord.com/api/v10/users/@me', { headers });
@@ -103,11 +111,7 @@ app.get('/callback', async (req, res) => {
       const guildId = item.guildId || item.guild_id;
       const roleId = item.roleId || item.role_id;
       if (!guildId || !roleId) continue;
-
-      const memberRes = await fetch(
-        `https://discord.com/api/v10/users/@me/guilds/${guildId}/member`,
-        { headers }
-      );
+      const memberRes = await fetch(`https://discord.com/api/v10/users/@me/guilds/${guildId}/member`, { headers });
       if (memberRes.status !== 200) continue;
       const member = await memberRes.json();
       if (Array.isArray(member.roles) && member.roles.includes(roleId)) {
@@ -131,7 +135,6 @@ app.get('/callback', async (req, res) => {
     stored.contentKey = CONTENT_KEY;
     stored.userId = userId;
     stored.verifiedAt = Date.now();
-
     res.send(page('✅ 验证通过', '请返回 SillyTavern，内容将自动加载。'));
   } catch (err) {
     stored.failed = true;
@@ -150,9 +153,7 @@ app.get('/poll', (req, res) => {
     token: stored?.token || null,
     contentKey: stored?.verified ? stored.contentKey : null,
     userId: stored?.userId || null,
-    timestamp: stored?.verified
-      ? stored.verifiedAt
-      : (stored?.failed ? stored.failedAt : null),
+    timestamp: stored?.verified ? stored.verifiedAt : (stored?.failed ? stored.failedAt : null),
     keyFingerprint: KEY_FINGERPRINT,
   });
 });
@@ -164,14 +165,11 @@ app.get('/version', (req, res) => {
 
 setInterval(() => {
   const cutoff = Date.now() - 60 * 60 * 1000;
-  for (const [key, value] of stateStore) {
-    if (value.createdAt < cutoff) stateStore.delete(key);
-  }
+  for (const [k, v] of stateStore) if (v.createdAt < cutoff) stateStore.delete(k);
 }, 60 * 1000);
 
 function page(title, body) {
-  return `<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:40px">
-    <h1>${title}</h1><p>${body}</p></body></html>`;
+  return `<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:40px"><h1>${title}</h1><p>${body}</p></body></html>`;
 }
 
 app.listen(PORT, '0.0.0.0', () => console.log(`Auth backend running on port ${PORT}`));
