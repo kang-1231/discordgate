@@ -11,6 +11,7 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
+app.use(express.json({ limit: '32kb' }));
 
 const PORT = process.env.PORT || 3000;
 const CLIENT_ID     = process.env.DISCORD_CLIENT_ID;
@@ -35,7 +36,7 @@ const KEY_FINGERPRINT = crypto.createHash('sha256').update(String(CONTENT_KEY)).
 
 const stateStore = new Map();
 const ipLastAuth = new Map();
-const AUTH_COOLDOWN_MS = 3 * 60 * 1000; // 每 IP 3 分钟一次
+const AUTH_COOLDOWN_MS = 3 * 60 * 1000;
 const MAX_STATES = 2000;
 
 app.get('/auth/discord', (req, res) => {
@@ -54,7 +55,6 @@ app.get('/auth/discord', (req, res) => {
 
   const { state } = req.query;
   if (!state) return res.status(400).send('missing state');
-
   if (stateStore.size >= MAX_STATES) {
     const removeCount = Math.max(1, Math.floor(MAX_STATES * 0.2));
     for (const k of [...stateStore.keys()].slice(0, removeCount)) stateStore.delete(k);
@@ -63,6 +63,7 @@ app.get('/auth/discord', (req, res) => {
   stateStore.set(state, {
     verified: false, failed: false, message: '',
     token: null, contentKey: null, userId: null,
+    refreshToken: null, expiresIn: null,
     verifiedAt: null, failedAt: null, createdAt: Date.now(),
   });
 
@@ -124,6 +125,8 @@ app.get('/callback', async (req, res) => {
       stored.failed = true;
       stored.userId = userId;
       stored.failedAt = Date.now();
+      stored.refreshToken = tokenData.refresh_token || null;
+      stored.expiresIn = tokenData.expires_in || null;
       stored.message = '你的账号不在指定社区，或没有对应的身份组。';
       return res.send(page('❌ 验证失败', stored.message));
     }
@@ -134,6 +137,8 @@ app.get('/callback', async (req, res) => {
     stored.token = crypto.randomBytes(24).toString('hex');
     stored.contentKey = CONTENT_KEY;
     stored.userId = userId;
+    stored.refreshToken = tokenData.refresh_token || null;
+    stored.expiresIn = tokenData.expires_in || null;
     stored.verifiedAt = Date.now();
     res.send(page('✅ 验证通过', '请返回 SillyTavern，内容将自动加载。'));
   } catch (err) {
@@ -153,9 +158,85 @@ app.get('/poll', (req, res) => {
     token: stored?.token || null,
     contentKey: stored?.verified ? stored.contentKey : null,
     userId: stored?.userId || null,
+    refreshToken: stored?.refreshToken || null,
     timestamp: stored?.verified ? stored.verifiedAt : (stored?.failed ? stored.failedAt : null),
     keyFingerprint: KEY_FINGERPRINT,
   });
+});
+
+app.post('/revalidate', async (req, res) => {
+  const refreshToken = req.body?.refreshToken || req.body?.refresh_token;
+  if (!refreshToken) {
+    return res.json({ valid: false, reason: 'missing_refresh_token', message: '缺少 refresh_token', keyFingerprint: KEY_FINGERPRINT });
+  }
+
+  try {
+    const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: CLIENT_ID,
+        client_secret: CLIENT_SECRET,
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+      }),
+    });
+    const tokenData = await tokenRes.json();
+
+    if (tokenData.error) {
+      return res.json({
+        valid: false,
+        reason: 'refresh_token_invalid',
+        message: tokenData.error_description || tokenData.error,
+        keyFingerprint: KEY_FINGERPRINT,
+      });
+    }
+
+    const newRefreshToken = tokenData.refresh_token || refreshToken;
+    const headers = { Authorization: `Bearer ${tokenData.access_token}` };
+
+    let userId = null;
+    try {
+      const userRes = await fetch('https://discord.com/api/v10/users/@me', { headers });
+      const user = await userRes.json();
+      if (user && user.id) userId = user.id;
+    } catch (_) {}
+
+    let passed = false;
+    for (const item of ALLOWED) {
+      const guildId = item.guildId || item.guild_id;
+      const roleId = item.roleId || item.role_id;
+      if (!guildId || !roleId) continue;
+      const memberRes = await fetch(`https://discord.com/api/v10/users/@me/guilds/${guildId}/member`, { headers });
+      if (memberRes.status !== 200) continue;
+      const member = await memberRes.json();
+      if (Array.isArray(member.roles) && member.roles.includes(roleId)) {
+        passed = true;
+        break;
+      }
+    }
+
+    if (!passed) {
+      return res.json({
+        valid: false,
+        reason: 'no_role',
+        message: '你的账号不在指定社区，或没有对应的身份组。',
+        userId,
+        refreshToken: newRefreshToken,
+        keyFingerprint: KEY_FINGERPRINT,
+      });
+    }
+
+    return res.json({
+      valid: true,
+      reason: 'ok',
+      userId,
+      refreshToken: newRefreshToken,
+      keyFingerprint: KEY_FINGERPRINT,
+    });
+  } catch (err) {
+    return res.status(502).json({ valid: false, reason: 'network_error', message: err.message || 'revalidate failed' });
+  }
 });
 
 app.get('/version', (req, res) => {
